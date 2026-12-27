@@ -24,6 +24,7 @@ const SVG_ICONS = {
   "plus-circle": [512, "M256 8C119 8 8 119 8 256s111 248 248 248 248-111 248-248S393 8 256 8zm144 276c0 6.6-5.4 12-12 12h-92v92c0 6.6-5.4 12-12 12h-56c-6.6 0-12-5.4-12-12v-92h-92c-6.6 0-12-5.4-12-12v-56c0-6.6 5.4-12 12-12h92v-92c0-6.6 5.4-12 12-12h56c6.6 0 12 5.4 12 12v92h92c6.6 0 12 5.4 12 12v56z"],
   "trash": [448, "M432 32H312l-9.4-18.7A24 24 0 0 0 281.1 0H166.8a23.72 23.72 0 0 0-21.4 13.3L136 32H16A16 16 0 0 0 0 48v32a16 16 0 0 0 16 16h416a16 16 0 0 0 16-16V48a16 16 0 0 0-16-16zM53.2 467a48 48 0 0 0 47.9 45h245.8a48 48 0 0 0 47.9-45L416 128H32z"],
   "calculator": [448, "M400 0H48C22.4 0 0 22.4 0 48v416c0 25.6 22.4 48 48 48h352c25.6 0 48-22.4 48-48V48c0-25.6-22.4-48-48-48zM128 435.2c0 6.4-6.4 12.8-12.8 12.8H76.8c-6.4 0-12.8-6.4-12.8-12.8v-38.4c0-6.4 6.4-12.8 12.8-12.8h38.4c6.4 0 12.8 6.4 12.8 12.8v38.4zm0-128c0 6.4-6.4 12.8-12.8 12.8H76.8c-6.4 0-12.8-6.4-12.8-12.8v-38.4c0-6.4 6.4-12.8 12.8-12.8h38.4c6.4 0 12.8 6.4 12.8 12.8v38.4zm128 128c0 6.4-6.4 12.8-12.8 12.8h-38.4c-6.4 0-12.8-6.4-12.8-12.8v-38.4c0-6.4 6.4-12.8 12.8-12.8h38.4c6.4 0 12.8 6.4 12.8 12.8v38.4zm0-128c0 6.4-6.4 12.8-12.8 12.8h-38.4c-6.4 0-12.8-6.4-12.8-12.8v-38.4c0-6.4 6.4-12.8 12.8-12.8h38.4c6.4 0 12.8 6.4 12.8 12.8v38.4zm128 128c0 6.4-6.4 12.8-12.8 12.8h-38.4c-6.4 0-12.8-6.4-12.8-12.8V268.8c0-6.4 6.4-12.8 12.8-12.8h38.4c6.4 0 12.8 6.4 12.8 12.8v166.4zm0-256c0 6.4-6.4 12.8-12.8 12.8H76.8c-6.4 0-12.8-6.4-12.8-12.8V76.8C64 70.4 70.4 64 76.8 64h294.4c6.4 0 12.8 6.4 12.8 12.8v102.4z"],
+  "times": [352, "M242.72 256l100.07-100.07c12.28-12.28 12.28-32.19 0-44.48l-22.24-22.24c-12.28-12.28-32.19-12.28-44.48 0L176 189.28 75.93 89.21c-12.28-12.28-32.19-12.28-44.48 0L9.21 111.45c-12.28 12.28-12.28 32.19 0 44.48L109.28 256 9.21 356.07c-12.28 12.28-12.28 32.19 0 44.48l22.24 22.24c12.28 12.28 32.2 12.28 44.48 0L176 322.72l100.07 100.07c12.28 12.28 32.2 12.28 44.48 0l22.24-22.24c12.28-12.28 12.28-32.19 0-44.48L242.72 256z"],
 };
 
 const setSvgIcon = function(element, name) {
@@ -86,6 +87,43 @@ const getConfig = async function() {
     console.error('Error when fetching config', err);
     return {};
   }
+}
+
+// Retrieve and normalize (convert to standard format) custom assignments from course config
+const getCustomAssignments = function(config) {
+  return (config.custom_assignments ?? []).map((assignment, i) => (
+    { id: -(i+1), assignment_group_id: assignment.group, name: assignment.name, score: assignment.score ?? null, points_possible: assignment.total }
+  ));
+}
+
+// Add custom assignments to existing assignment groups
+const mergeCustomAssignments = function(groups, customAssignments) {
+  if (customAssignments.length === 0) {
+    return groups;
+  }
+  const bins = {};
+  for (const assignment of customAssignments) {
+    (bins[assignment.assignment_group_id] ??= []).push(assignment);
+  }
+  return groups.map(group => ({
+    ...group,
+    assignments: group.assignments.concat(bins[group.id] ?? [])
+  }));
+}
+
+// Get assignment score while considering custom assignments, what-if scores, graded assignments only
+const getAssignmentScore = function(assignment, whatIfScores, gradedAssignmentsOnly) {
+  const ungradedScore = gradedAssignmentsOnly ? null : 0;
+  if (assignment.id < 0) {
+    return assignment.score ?? ungradedScore;
+  }
+  // Check if the current assignment is excluded from grade calculation under the current conditions
+  // Assignment is missing if assignment.submission.missing is true; Assignment is ungraded if assignment.submission.score is null or if assignment.submission.workflow_state is not "graded"
+  const { score, missing, workflow_state } = assignment.submission;
+  if (gradedAssignmentsOnly && (missing || score === null || workflow_state !== 'graded') && whatIfScores !== 'DOM' && whatIfScores?.[assignment.id] === undefined) {
+    return null;
+  }
+  return whatIfScores === 'DOM' ? getWhatIfGrade(assignment) : whatIfScores?.[assignment.id] ?? score ?? ungradedScore;
 }
 
 // Numbers represent the lower limit for a given letter grade
@@ -3764,7 +3802,6 @@ if (document.title === 'Dashboard') {
       minGradePopup.classList.toggle('active');
       if (!minGradePopup.classList.contains('active')) {
         window.minGradeAssignment = null;
-        window.minGradeAssignmentName = null;
         return;
       }
       let elm = event.target;
@@ -3772,12 +3809,11 @@ if (document.title === 'Dashboard') {
         elm = elm.parentElement;
       }
       // Save the ID of the assignment that is being used for the "min grade" operation
-      window.minGradeAssignment = +(/\d+/.exec(elm.id)[0]);
+      window.minGradeAssignment = +(/-?\d+/.exec(elm.id)[0]);
       // Collect and store information about the "min grade" assignment: [assignment_name, assignment_group_id, assignment_point_total]
-      const assignment = (await (await fetch(`/api/v1/courses/${courseID}/assignments/${window.minGradeAssignment}`)).json());
+      const assignment = window.minGradeAssignment < 0 ? getCustomAssignments(config).find(assignment => assignment.id === window.minGradeAssignment) : await (await fetch(`/api/v1/courses/${courseID}/assignments/${window.minGradeAssignment}`)).json();
       window.minGradeAssignmentData = [assignment.name.trim(), assignment.assignment_group_id, assignment.points_possible];
-      window.minGradeAssignmentName = window.minGradeAssignmentData[0];
-      popupSubtitle.textContent = window.minGradeAssignmentName;
+      popupSubtitle.textContent = window.minGradeAssignmentData[0];
     }
 
     closeButton.addEventListener('click', togglePopup);
@@ -3832,8 +3868,9 @@ if (document.title === 'Dashboard') {
           // The course will use weighting if the course provides weighting or if the config has valid weighting
           config.use_weighting = course.apply_assignment_group_weights || validWeighting;
         }
+        const allGroups = mergeCustomAssignments(courseAssignments, getCustomAssignments(config));
         // Prepare assignment groups for the min grade search
-        for (const group of courseAssignments) {
+        for (const group of allGroups) {
           const data = {
             grades: [],
             weight: config.use_weighting ? (validWeighting ? config.weights[group.name] : group.group_weight) : 1,
@@ -3848,19 +3885,13 @@ if (document.title === 'Dashboard') {
             desiredGradeWarningMessage.textContent = '⚠️ Warning: ⚠️\nAssignment group has 0 weight';
           }
           for (const assignment of group.assignments) {
-            const missingFlag = assignment.submission.missing;
-            const ungradedFlag = assignment.submission.score === null|| assignment.submission.workflow_state !== 'graded';
-            const isTarget = assignment.id === window.minGradeAssignment;
             // Exclude assignments that do not count towards the final grade
             if (assignment.omit_from_final_grade || assignment.points_possible === null) {
               continue;
             }
             // Exclude missing/ungraded assignments unless they are the target or have a what-if score
-            if (!isTarget && gradedAssignmentsOnly && (missingFlag || ungradedFlag) && window.previousGradeConfig !== 'DOM' && window.previousGradeConfig?.[assignment.id] === undefined) {
-              continue;
-            }
             // Initialize the target score to zero and use existing scores for other assignments
-            const score = isTarget ? 0 : window.previousGradeConfig === 'DOM' ? getWhatIfGrade(assignment) : window.previousGradeConfig?.[assignment.id] ?? assignment.submission.score ?? (!gradedAssignmentsOnly ? 0 : null);
+            const score = assignment.id === window.minGradeAssignment ? 0 : getAssignmentScore(assignment, window.previousGradeConfig, gradedAssignmentsOnly);
             if (score === null || score === undefined) {
               continue;
             }
@@ -3871,7 +3902,7 @@ if (document.title === 'Dashboard') {
             });
           }
         }
-        const minScore = findMinimumScore(courseAssignments.map(group => map[group.name]), window.minGradeAssignment, desiredGrade, config.use_weighting);
+        const minScore = findMinimumScore(allGroups.map(group => map[group.name]), window.minGradeAssignment, desiredGrade, config.use_weighting);
         updateMinGradeDisplay(minScore, targetTotal);
       } catch (err) {
         desiredGradeErrorMessage.textContent = err.message;
@@ -3890,7 +3921,8 @@ if (document.title === 'Dashboard') {
     minScoreButton.style.fontSize = '1.2em';
     minScoreButton.appendChild(minScoreIcon);
     // Apply the mutation observer to all of the assignment grade cells and add min grade buttons
-    const assignmentGradeCells = document.getElementById('grades_summary').querySelectorAll('tbody tr:not(.hard_coded) span.grade');
+    const gradesTable = document.getElementById('grades_summary');
+    const assignmentGradeCells = gradesTable.querySelectorAll('tbody tr:not(.hard_coded) span.grade');
     for (const gradeCell of assignmentGradeCells) {
       const cell = gradeCell.parentElement.parentElement.parentElement.nextElementSibling;
       const minScoreElm = minScoreButton.cloneNode(true);
@@ -3903,16 +3935,196 @@ if (document.title === 'Dashboard') {
         childList: true
       });
     }
-    if (assignmentGradeCells.length !== 0) {
-      const detailsHeaderText = document.createElement('p');
-      detailsHeaderText.innerHTML = 'Min Score for<br>Desired Grade';
-      detailsHeaderText.style.fontSize = '.7em';
-      detailsHeaderText.style.fontWeight = 550;
-      detailsHeaderText.style.textAlign = 'center';
-      const detailsHeader = document.getElementById('grades_summary').querySelector('thead .assignment_score').nextElementSibling;
-      detailsHeader.appendChild(detailsHeaderText);
-      detailsHeader.style.paddingLeft = 0;
+    const scoreHeader = gradesTable.querySelector('thead .assignment_score');
+    const headerCells = scoreHeader.parentElement.cells;
+    const scoreColumn = scoreHeader.cellIndex;
+    const calculatorColumn = scoreColumn+1;
+    const actionsColumn = headerCells.length-1;
+
+    const detailsHeaderText = document.createElement('p');
+    detailsHeaderText.innerHTML = 'Min Score for<br>Desired Grade';
+    detailsHeaderText.style.fontSize = '.7em';
+    detailsHeaderText.style.fontWeight = 550;
+    detailsHeaderText.style.textAlign = 'center';
+    const detailsHeader = headerCells[calculatorColumn];
+    detailsHeader.appendChild(detailsHeaderText);
+    detailsHeader.style.paddingLeft = 0;
+
+    const makeCustomAssignmentButton = function(iconName, title, onClick) {
+      const button = document.createElement('button');
+      button.type = 'button'; // prevent form submission
+      button.classList.add('custom-assignment-icon-btn');
+      button.title = title;
+      const icon = document.createElement('i');
+      icon.classList.add('fas', `fa-${iconName}`);
+      setSvgIcon(icon, iconName);
+      button.appendChild(icon);
+      button.addEventListener('click', onClick);
+      return button;
+    };
+    const displayCustomAssignmentRows = function() {
+      const tbody = gradesTable.querySelector('tbody');
+      tbody.querySelectorAll('.custom-assignment-row').forEach(row => row.remove());
+      const bottomRow = tbody.querySelector('tr.group_total, tr.final_grade');
+      for (const [i, assignment] of getCustomAssignments(config).entries()) {
+        const group = courseAssignments.find(group => group.id === assignment.assignment_group_id);
+        // create custom assignment row
+        const row = document.createElement('tr');
+        row.id = `submission_${assignment.id}`;
+        row.classList.add('canvas-grades-pro', 'custom-assignment-row');
+        // name and assignment group
+        const title = document.createElement('th');
+        title.scope = 'row';
+        title.classList.add('title');
+        const nameLabel = document.createElement('span');
+        nameLabel.classList.add('custom-assignment-name');
+        nameLabel.textContent = assignment.name;
+        const context = document.createElement('div');
+        context.classList.add('context');
+        context.style.visibility = 'visible';
+        context.textContent = `Custom · ${group?.name ?? 'Group unknown ⚠️'}`;
+        title.append(nameLabel, context);
+        row.append(title);
+        for (let i = 1; i < headerCells.length; i++) {
+          row.insertCell();
+        }
+        // score
+        const scoreCell = row.cells[scoreColumn];
+        scoreCell.classList.add('assignment_score', 'custom-assignment-score');
+        scoreCell.textContent = `${assignment.score ?? '-' } / ${assignment.points_possible}`;
+        // If group does not exist then the current custom assignment cannot be used for grading (or min grade calculations)
+        if (group) {
+          const calcCell = row.cells[calculatorColumn];
+          const minScoreElm = minScoreButton.cloneNode(true);
+          minScoreElm.addEventListener('click', togglePopup);
+          calcCell.appendChild(minScoreElm);
+          calcCell.style.textAlign = 'center';
+          calcCell.style.verticalAlign = 'middle';
+          calcCell.style.paddingLeft = 0;
+        }
+        const actionsCell = row.cells[actionsColumn];
+        actionsCell.classList.add('custom-assignment-actions');
+        actionsCell.append(
+          makeCustomAssignmentButton('edit', 'Edit custom assignment', () => startEdit(i, assignment)),
+          makeCustomAssignmentButton('trash', 'Delete custom assignment', () => deleteCustomAssignment(i, assignment))
+        );
+        // Add above the group/final total rows
+        tbody.insertBefore(row, bottomRow);
+      }
+    };
+    // create custom assignments widget
+    const customDetails = document.createElement('details');
+    customDetails.classList.add('canvas-grades-pro', 'custom-assignments');
+    customDetails.innerHTML = `<summary>Custom Assignments</summary>
+    <form class="custom-assignment-form" novalidate>
+      <div class="custom-assignment-fields">
+        <label>Name <input name="name" type="text" autocomplete="off"></label>
+        <label>Assignment group <select name="group"><option value="">Select assignment group</option></select></label>
+        <label>Possible points <input class="custom-assignment-number" name="points" type="number" step="any" min="0"></label>
+        <label>Score (optional) <input class="custom-assignment-number" name="score" type="number" step="any"></label>
+        <button type="submit" class="Button Button--primary custom-assignment-submit">Add assignment</button>
+      </div>
+      <p class="custom-assignment-error"></p>
+    </form>`;
+    gradesTable.before(customDetails);
+    const customAssignmentForm = customDetails.querySelector('form');
+    const customAssignmentError = customDetails.querySelector('.custom-assignment-error');
+    const customSubmit = customDetails.querySelector('.custom-assignment-submit');
+    const nameInput = customAssignmentForm.elements.name;
+    const groupSelect = customAssignmentForm.elements.group;
+    const pointsInput = customAssignmentForm.elements.points;
+    const scoreInput = customAssignmentForm.elements.score;
+    // add assignment groups to dropdown
+    for (const group of courseAssignments) {
+      const option = document.createElement('option');
+      option.value = group.id;
+      option.textContent = group.name;
+      groupSelect.appendChild(option);
     }
+
+    let editingIdx = null;
+    const setCustomAssignmentError = function(msg) {
+      customAssignmentError.textContent = msg;
+      customAssignmentError.style.display = msg === '' ? 'none' : 'revert';
+    };
+    const resetCustomAssignmentForm = function() {
+      editingIdx = null;
+      customAssignmentForm.reset();
+      customSubmit.textContent = 'Add assignment';
+      cancelEditBtn.hidden = true;
+      setCustomAssignmentError('');
+    };
+    const cancelEditBtn = makeCustomAssignmentButton('times', 'Cancel editing', resetCustomAssignmentForm);
+    cancelEditBtn.hidden = true;
+    customAssignmentForm.firstElementChild.append(cancelEditBtn);
+
+    const saveAndRefreshCustomAssignments = async function() {
+      if (config.custom_assignments?.length === 0) {
+        delete config.custom_assignments;
+      }
+      await saveConfig(config, courseID);
+      displayCustomAssignmentRows();
+      await updateGradeDisplay(null, window.previousGradeConfig);
+    };
+    const startEdit = function(idx, assignment) {
+      editingIdx = idx;
+      nameInput.value = assignment.name;
+      groupSelect.value = courseAssignments.some(group => group.id === assignment.assignment_group_id) ? assignment.assignment_group_id : '';
+      pointsInput.value = assignment.points_possible;
+      scoreInput.value = assignment.score ?? '';
+      customSubmit.textContent = 'Save changes';
+      cancelEditBtn.hidden = false;
+      setCustomAssignmentError('');
+      customDetails.open = true;
+      nameInput.focus();
+    };
+    const deleteCustomAssignment = async function(idx, assignment) {
+      if (!confirm(`Delete "${assignment.name}"?`)) {
+        return;
+      }
+      config.custom_assignments.splice(idx,1);
+      resetCustomAssignmentForm();
+      await saveAndRefreshCustomAssignments();
+    };
+    customAssignmentForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      const assignmentName = nameInput.value.trim();
+      const total = pointsInput.value === '' ? -1 : +pointsInput.value;
+      const scoreValue = scoreInput.value === '' ? null : +scoreInput.value;
+      if (assignmentName === '') {
+        setCustomAssignmentError('Enter an assignment name');
+        return nameInput.focus();
+      }
+      if (groupSelect.value === '') {
+        setCustomAssignmentError('Select an existing assignment group');
+        return groupSelect.focus();
+      }
+      if (!Number.isFinite(total) || total < 0) {
+        setCustomAssignmentError('Enter a non-negative number for possible points');
+        return pointsInput.focus();
+      }
+      if (scoreInput.validity.badInput || (scoreValue !== null && !Number.isFinite(scoreValue))) {
+        setCustomAssignmentError('Enter a number for score, or leave it blank');
+        return scoreInput.focus();
+      }
+      // update custom assignment storage and save
+      const data = {
+        group: +groupSelect.value,
+        name: assignmentName,
+        total
+      };
+      if (scoreValue !== null) {
+        data.score = scoreValue;
+      }
+      config.custom_assignments ??= [];
+      if (editingIdx !== null) {
+        config.custom_assignments[editingIdx] = data;
+      } else {
+        config.custom_assignments.push(data);
+      }
+      resetCustomAssignmentForm();
+      await saveAndRefreshCustomAssignments();
+    });
     calculateButton.addEventListener('click', calculateMinGrade);
     desiredGradeInput.addEventListener('keydown', event => {
       if (event.key === 'Enter') {
@@ -3920,6 +4132,7 @@ if (document.title === 'Dashboard') {
       }
     });
     // Set the grade display initially (when the course page loads in)
+    displayCustomAssignmentRows();
     await updateGradeDisplay(null, window.previousGradeConfig);
   })
   .catch(err => {
@@ -3982,6 +4195,7 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
     groups = await fetchAllPages(`/api/v1/courses/${course.id}/assignment_groups?per_page=100&include[]=assignments&include[]=score_statistics&include[]=overrides&include[]=submission`);
   }
   try {
+    groups = mergeCustomAssignments(groups, getCustomAssignments(config));
     // Check if ungraded/missing assignments are included in the grade calculation process
     const gradedAssignmentsOnly = document.getElementById('only_consider_graded_assignments')?.checked ?? true;
     // Store assignments and other data for each category
@@ -4015,19 +4229,12 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
       for (const assignment of group.assignments) {
         // Do not include assignments that are not counted towards your final grade (also don't include assignments that have not been graded)
         // Don't consider missing/ungraded assignments if the gradedAssignmentsOnly checkbox is ticked or if there isn't a what-if score
-        // Assignment is missing if assignment.submission.missing is true; Assignment is ungraded if assignment.submission.score is null or if assignment.submission.workflow_state is not "graded"
-        const missingFlag = assignment.submission.missing;
-        const ungradedFlag = assignment.submission.score === null || assignment.submission.workflow_state !== 'graded';
-        if (assignment.omit_from_final_grade || (gradedAssignmentsOnly && ((missingFlag || ungradedFlag) && whatIfScores !== 'DOM' && whatIfScores?.[assignment.id] === undefined))) {
+        const total = assignment.points_possible;
+        if (assignment.omit_from_final_grade || total === null) {
           continue;
         }
         const statistics = assignment.score_statistics;
-        const total = assignment.points_possible;
-        if (total === null) {
-          continue;
-        }
-        // Use What-If score if there is one available
-        const score = whatIfScores === 'DOM' ? getWhatIfGrade(assignment) : whatIfScores?.[assignment.id] ?? assignment.submission.score ?? (!gradedAssignmentsOnly ? 0 : null);
+        const score = getAssignmentScore(assignment, whatIfScores, gradedAssignmentsOnly);
         // Skip this assignment if the score is null
         if (score === null || score === undefined) {
           continue;
