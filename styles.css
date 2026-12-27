@@ -418,6 +418,77 @@
     margin-top: 10px;
 }
 
+.canvas-grades-pro.custom-assignments {
+    margin-block: 1em;
+}
+
+.canvas-grades-pro.custom-assignments summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.canvas-grades-pro .custom-assignment-form {
+    margin-block: .5em;
+}
+
+.canvas-grades-pro .custom-assignment-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: .5em;
+}
+
+.canvas-grades-pro .custom-assignment-fields label {
+    display: grid;
+    gap: .2em;
+    margin: 0;
+}
+
+.canvas-grades-pro .custom-assignment-fields input,
+.canvas-grades-pro .custom-assignment-fields select,
+.canvas-grades-pro .custom-assignment-submit,
+.canvas-grades-pro .custom-assignment-fields .custom-assignment-icon-btn {
+    box-sizing: border-box;
+    height: 2.25rem;
+    margin: 0;
+}
+
+.canvas-grades-pro .custom-assignment-number {
+    width: 7em;
+}
+
+.canvas-grades-pro .custom-assignment-fields select {
+    max-width: 18em;
+}
+
+.canvas-grades-pro .custom-assignment-icon-btn {
+    background: transparent;
+    border: 0;
+    color: inherit;
+    cursor: pointer;
+    padding: .3em .4em;
+}
+
+.canvas-grades-pro.custom-assignment-row.dropped .custom-assignment-name,
+.canvas-grades-pro.custom-assignment-row.dropped .custom-assignment-score {
+    opacity: .6;
+    text-decoration: line-through;
+}
+
+.canvas-grades-pro .custom-assignment-actions {
+    white-space: nowrap;
+}
+
+.canvas-grades-pro .custom-assignment-error {
+    color: red;
+    display: none;
+    margin: .25em 0 0;
+}
+
+#grades_summary .canvas-grades-pro td.assignment_score.custom-assignment-score {
+    cursor: default;
+}
+
 /* TOGGLE SWITCH */
 
 .canvas-grades-pro.switch-container .switch {
