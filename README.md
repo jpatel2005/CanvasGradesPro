@@ -56,10 +56,9 @@ If you have any feature suggestions or improvements that can be made to the exte
 
 ### Known Bugs / Issues + Things I'm Working On:
 - Issues
-  - Assignment groups with the same name are indistinguishable
   - Grade overlay and GPA card load slowly
 - Working On:
-  - Adding custom assignments (current scope: to an existing assignment group)
+  - N/A
 
 ## Final Notes
 
