@@ -89,6 +89,75 @@ const getConfig = async function() {
   }
 }
 
+// Course config version
+// v1 (unlabeled): weights and drops keyed by assignment group name
+// v2: weight and drops keyed by assignment group ID
+const CONFIG_VERSION = 2;
+
+// Migrate legacy weights/drops keyed by name in course config to assignment group IDs
+const migrateGroupSettings = function(config, groups) {
+  if ((config.version ?? 1) >= 2 || (isObjectEmpty(config.weights) && isObjectEmpty(config.drops))) {
+    return false;
+  }
+  const groupsByName = {};
+  for (const group of groups) {
+    (groupsByName[group.name] ??= []).push(group);
+  }
+  if (!isObjectEmpty(config.weights)) {
+    const canMigrate = Object.keys(config.weights).length === groups.length && groups.every(group => {
+      const val = config.weights[group.name];
+      return groupsByName[group.name].length === 1 && val !== '' && val !== null && val !== undefined && +val >= 0;
+    });
+    if (canMigrate) {
+      const weights = {};
+      for (const group of groups) {
+        weights[group.id] = +config.weights[group.name];
+      }
+      config.weights = weights;
+    } else {
+      delete config.weights;
+    }
+  }
+  if (!isObjectEmpty(config.drops)) {
+    const drops = {};
+    for (const [key, value] of Object.entries(config.drops)) {
+      const groups = groupsByName[key];
+      if (groups?.length === 1) {
+        drops[groups[0].id] = value;
+      }
+    }
+    if (isObjectEmpty(drops)) {
+      delete config.drops;
+    } else {
+      config.drops = drops;
+    }
+  }
+  if (!isObjectEmpty(config.weights) || !isObjectEmpty(config.drops)) {
+    config.version = CONFIG_VERSION;
+  }
+  return true;
+}
+
+const hasValidWeights = function(config, groups) {
+  const weights = config.weights;
+  return !isObjectEmpty(weights) && Object.keys(weights).length === groups.length && groups.every(group => weights[group.id] !== null && weights[group.id] !== undefined && weights[group.id] >= 0);
+}
+
+// Add numbers to repeated assignment group names
+const getGroupLabels = function(groups) {
+  const labels = {};
+  const counts = {};
+  const seen = {};
+  for (const group of groups) {
+    counts[group.name] = (counts[group.name] ?? 0) + 1;
+  }
+  for (const group of groups) {
+    seen[group.name] = (seen[group.name] ?? 0) + 1;
+    labels[group.id] = counts[group.name] === 1 ? group.name : `${group.name} (${seen[group.name]})`;
+  }
+  return labels;
+}
+
 // Retrieve and normalize (convert to standard format) custom assignments from course config
 const getCustomAssignments = function(config) {
   return (config.custom_assignments ?? []).map((assignment, i) => (
@@ -2470,6 +2539,10 @@ if (document.title === 'Dashboard') {
       method: 'GET'
     })).json();
     const courseAssignments = await fetchAllPages(`/api/v1/courses/${courseID}/assignment_groups?per_page=100&include[]=assignments&include[]=score_statistics&include[]=overrides&include[]=submission`);
+    const groupLabels = getGroupLabels(courseAssignments);
+    if (migrateGroupSettings(config, courseAssignments)) {
+      await saveConfig(config, courseID);
+    }
     if (course.grading_standard_id !== null && course.grading_standard_id !== undefined) {
       classGradingStandard = await retrieveGradingStandard(course.id, course.grading_standard_id);
     }
@@ -2498,10 +2571,11 @@ if (document.title === 'Dashboard') {
         const tbody_row = document.createElement('tr'); 
         const tbody_group = document.createElement('th');
         const tbody_weight = document.createElement('td');
+        tbody_row.dataset.groupId = group.id;
         tbody_group.scope = 'col';
-        tbody_group.textContent = group.name;
+        tbody_group.textContent = groupLabels[group.id];
         tbody_weight.scope = 'col'; 
-        tbody_weight.textContent = config.weights?.[group.name] !== undefined ? +config.weights[group.name].toFixed(2) + '%' : '';
+        tbody_weight.textContent = config.weights?.[group.id] !== undefined ? +config.weights[group.id].toFixed(2) + '%' : '';
         // Add table body row to the table body
         tbody_row.appendChild(tbody_group);
         tbody_row.appendChild(tbody_weight);
@@ -2524,6 +2598,19 @@ if (document.title === 'Dashboard') {
       table.appendChild(thead);
       table.appendChild(tbody);
       table.style.display = 'none';
+    } else {
+      const groupMap = {};
+      for (const group of courseAssignments) {
+        (groupMap[group.name] ??= []).push(group);
+      }
+      const weightRows = document.querySelectorAll('table.summary:not([id]) tbody tr:not(:last-child)');
+      for (const row of weightRows) {
+        const group = groupMap[row.firstElementChild.textContent]?.shift();
+        if (group) {
+          row.dataset.groupId = group.id;
+          row.firstElementChild.textContent = groupLabels[group.id];
+        }
+      }
     }
     // If the table existed initially and if there are weights available, then use these weights
     // If the weights are not complete / invalid (e.g. due to extra groups being added), reset to class default and force save
@@ -2531,14 +2618,14 @@ if (document.title === 'Dashboard') {
       const tableRows = document.querySelectorAll('table.summary:not([id]) tbody tr');
       // First check for invalid / incomplete weights
       const originalWeights = {};
-      let validWeights = true;
+      let validWeights = hasValidWeights(config, courseAssignments);
       tableRows.forEach((row,idx) => {
         if (idx === tableRows.length - 1) {
           return;
         }
-        const curr = config.weights[row.firstElementChild.textContent]; 
+        const curr = config.weights[row.dataset.groupId]; 
         const rowWeight = +row.lastElementChild.textContent.replace('%', '');
-        originalWeights[row.firstElementChild.textContent] = rowWeight;
+        originalWeights[row.dataset.groupId] = rowWeight;
         if (curr === undefined || curr === null) {
           validWeights = false;
         }
@@ -2558,8 +2645,8 @@ if (document.title === 'Dashboard') {
         if (idx === tableRows.length - 1) {
           return;
         }
-        row.lastElementChild.textContent = config.weights[row.firstElementChild.textContent] + '%';
-        weightSum += +config.weights[row.firstElementChild.textContent];
+        row.lastElementChild.textContent = config.weights[row.dataset.groupId] + '%';
+        weightSum += +config.weights[row.dataset.groupId];
       });
       tableRows[tableRows.length-1].lastElementChild.textContent = +weightSum.toFixed(2) + '%';
     }
@@ -2666,9 +2753,10 @@ if (document.title === 'Dashboard') {
       const tbody_drops = document.createElement('td');
       // First try to get drops from config first, then try to get drops from the course rules, or else set the drops as 0
       // For each group, the drops format is an array of the following format: [# of low grades to drop, # of high grades to drop]
-      const curr = config.drops?.[group.name] ?? [group.rules.drop_lowest ?? 0, group.rules.drop_highest ?? 0];
+      const curr = config.drops?.[group.id] ?? [group.rules.drop_lowest ?? 0, group.rules.drop_highest ?? 0];
+      tbody_row.dataset.groupId = group.id;
       tbody_group.scope = 'col';
-      tbody_group.textContent = group.name;
+      tbody_group.textContent = groupLabels[group.id];
       tbody_drops.scope = 'col';
       tbody_drops.textContent = `${curr[0]} low, ${curr[1]} high`;
       tbody_drops.dataset.low_drops = curr[0];
@@ -2927,7 +3015,7 @@ if (document.title === 'Dashboard') {
         const groupWeights = {};
         let weightSum = 0;
         for (const group of courseAssignments) {
-          groupWeights[group.name] = group.group_weight;
+          groupWeights[group.id] = group.group_weight;
           weightSum += group.group_weight;
         }
         // Update the rows of the weights table using the weights that were just placed into a dictionary
@@ -2936,12 +3024,12 @@ if (document.title === 'Dashboard') {
           const gradeCell = row.lastElementChild;
           // Remove input
           gradeCell.replaceChildren();
-          gradeCell.textContent = groupWeights[row.firstElementChild.textContent] + '%';
+          gradeCell.textContent = groupWeights[row.dataset.groupId] + '%';
         }
         table.querySelector('tbody tr:last-child td').textContent = +weightSum.toFixed(2) + '%';
         closeWeightEditor();
         // Delete weights from config (use config set by course unless user explicitly sets weights)
-        delete config.weights
+        delete config.weights;
         config.use_weighting = true;
         await saveConfig(config, courseID);
         await updateGradeDisplay(null, window.previousGradeConfig);
@@ -2974,7 +3062,7 @@ if (document.title === 'Dashboard') {
           return;
         }
         weightSum += weight;
-        values[input.parentElement.previousElementSibling.textContent] = weight;
+        values[input.parentElement.parentElement.dataset.groupId] = weight;
       }
       // Reveal an error message if the weights don't add up to a value > 0
       if (weightSum <= 0) {
@@ -2989,16 +3077,17 @@ if (document.title === 'Dashboard') {
       // Configure each of the weighting table cells 
       for (const input of weightInputs) {
         const tableCell = input.parentElement;
+        const groupID = tableCell.parentElement.dataset.groupId;
         if (inputIdx === weightInputs.length - 1) {
           const diff = +((10000 - scaledWeightSum) / 100).toFixed(2);
-          values[tableCell.previousElementSibling.textContent] = diff;
+          values[groupID] = diff;
           tableCell.textContent = diff + '%';
           scaledWeightSum += 100 * diff;
           continue;
         }
-        values[tableCell.previousElementSibling.textContent] = +(k * values[tableCell.previousElementSibling.textContent]).toFixed(2);
-        tableCell.textContent = values[tableCell.previousElementSibling.textContent] + '%';
-        scaledWeightSum += 100 * values[tableCell.previousElementSibling.textContent];
+        values[groupID] = +(k * values[groupID]).toFixed(2);
+        tableCell.textContent = values[groupID] + '%';
+        scaledWeightSum += 100 * values[groupID];
         inputIdx++;
       }
       // If the sum is still not 100, something is wrong (this has tested though so it should work -- there may be a tiny amount of error in the scaling process)
@@ -3010,10 +3099,11 @@ if (document.title === 'Dashboard') {
       closeWeightEditor();
       // If no weighting existing before save or if not all weights are the same, then save weighting normally, else drop weighting from config
       const changesMade = !course.apply_assignment_group_weights || !courseAssignments.every(group => 
-        group.group_weight === values[group.name]
+        group.group_weight === values[group.id]
       );
       if (changesMade) {
         config.weights = values;
+        config.version = CONFIG_VERSION;
       } else {
         delete config.weights;
       }
@@ -3361,17 +3451,17 @@ if (document.title === 'Dashboard') {
       // If the reset drops checkbox is ticked, then use the drop counts from the class rules, or else use 0 if the class rule is not present
       if (resetDrops.checked) {
         for (const group of courseAssignments) {
-          defaultMap[group.name] = [group.rules.drop_lowest ?? 0, group.rules.drop_highest ?? 0];
+          defaultMap[group.id] = [group.rules.drop_lowest ?? 0, group.rules.drop_highest ?? 0];
         }
       }
       const dropRules = {};
       const dropsRows = document.querySelectorAll('#drops_table tbody tr');
       for (const row of dropsRows) {
-        const groupName = row.firstElementChild.textContent;
+        const groupID = row.dataset.groupId;
         // If reset drops is set, then upate the input value to the count provided by the class rules, or 0 if there isn't a given value 
         if (resetDrops.checked) {
-          row.lastElementChild.lastElementChild.firstElementChild.value = defaultMap[groupName][0];
-          row.lastElementChild.lastElementChild.lastElementChild.value = defaultMap[groupName][1];
+          row.lastElementChild.lastElementChild.firstElementChild.value = defaultMap[groupID][0];
+          row.lastElementChild.lastElementChild.lastElementChild.value = defaultMap[groupID][1];
         }
         // Read value from the input and perform validation before adding the value to the drop rules map
         const lowDrops = +row.lastElementChild.lastElementChild.firstElementChild.value;
@@ -3382,7 +3472,7 @@ if (document.title === 'Dashboard') {
           dropsErrorMessage.style.display = 'flex';
           return;
         }
-        dropRules[groupName] = [lowDrops, highDrops];
+        dropRules[groupID] = [lowDrops, highDrops];
       }
       dropsErrorMessage.textContent = '';
       dropsErrorMessage.style.display = 'none';
@@ -3399,12 +3489,13 @@ if (document.title === 'Dashboard') {
       // Check if the changes result in the rules set by the class. If so, then remove drops config 
       // This behavior should be implemented since the user will want to stay up-to-date with all course updates and not fall behind due to "useless"/expired config  
       const changesMade = !courseAssignments.every(group => {
-        const [lowest, highest] = dropRules[group.name];
+        const [lowest, highest] = dropRules[group.id];
         return (group.rules.drop_lowest ?? 0) === lowest && (group.rules.drop_highest ?? 0) === highest; 
       });
       // Modify config before saving the config to storage and updating the grade display (remove drops if changes were not made)
       if (changesMade) {
         config.drops = dropRules;
+        config.version = CONFIG_VERSION;
       } else {
         delete config.drops;
       }
@@ -3860,10 +3951,7 @@ if (document.title === 'Dashboard') {
         const targetTotal = window.minGradeAssignmentData[2];
         // Check if ungraded/missing assignments are included in the grade calculation process
         const gradedAssignmentsOnly = document.getElementById('only_consider_graded_assignments')?.checked ?? true;
-        const validWeighting = !isObjectEmpty(config.weights) && (function() {
-          const weights = Object.values(config.weights);
-          return weights.length === courseAssignments.length && weights.every(weight => weight !== undefined && weight !== null);
-        })();
+        const validWeighting = hasValidWeights(config, courseAssignments);
         if (config.use_weighting === undefined) {
           // The course will use weighting if the course provides weighting or if the config has valid weighting
           config.use_weighting = course.apply_assignment_group_weights || validWeighting;
@@ -3873,12 +3961,12 @@ if (document.title === 'Dashboard') {
         for (const group of allGroups) {
           const data = {
             grades: [],
-            weight: config.use_weighting ? (validWeighting ? config.weights[group.name] : group.group_weight) : 1,
-            lowDrops: config.drops?.[group.name]?.[0] ?? group.rules.drop_lowest ?? 0,
-            highDrops: config.drops?.[group.name]?.[1] ?? group.rules.drop_highest ?? 0,
+            weight: config.use_weighting ? (validWeighting ? config.weights[group.id] : group.group_weight) : 1,
+            lowDrops: config.drops?.[group.id]?.[0] ?? group.rules.drop_lowest ?? 0,
+            highDrops: config.drops?.[group.id]?.[1] ?? group.rules.drop_highest ?? 0,
             neverDropIds: group.rules.never_drop ?? [],
           };
-          map[group.name] = data;
+          map[group.id] = data;
           // Warn if the target's group has zero weight
           if (group.id === targetGroupId) {
             desiredGradeWarningMessage.style.display = data.weight === 0 ? 'revert' : 'none';
@@ -3902,7 +3990,7 @@ if (document.title === 'Dashboard') {
             });
           }
         }
-        const minScore = findMinimumScore(allGroups.map(group => map[group.name]), window.minGradeAssignment, desiredGrade, config.use_weighting);
+        const minScore = findMinimumScore(allGroups.map(group => map[group.id]), window.minGradeAssignment, desiredGrade, config.use_weighting);
         updateMinGradeDisplay(minScore, targetTotal);
       } catch (err) {
         desiredGradeErrorMessage.textContent = err.message;
@@ -3982,7 +4070,7 @@ if (document.title === 'Dashboard') {
         const context = document.createElement('div');
         context.classList.add('context');
         context.style.visibility = 'visible';
-        context.textContent = `Custom · ${group?.name ?? 'Group unknown ⚠️'}`;
+        context.textContent = `Custom · ${groupLabels[group?.id] ?? 'Group unknown ⚠️'}`;
         title.append(nameLabel, context);
         row.append(title);
         for (let i = 1; i < headerCells.length; i++) {
@@ -4038,7 +4126,7 @@ if (document.title === 'Dashboard') {
     for (const group of courseAssignments) {
       const option = document.createElement('option');
       option.value = group.id;
-      option.textContent = group.name;
+      option.textContent = groupLabels[group.id];
       groupSelect.appendChild(option);
     }
 
@@ -4195,18 +4283,16 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
     groups = await fetchAllPages(`/api/v1/courses/${course.id}/assignment_groups?per_page=100&include[]=assignments&include[]=score_statistics&include[]=overrides&include[]=submission`);
   }
   try {
+    if (migrateGroupSettings(config, groups)) {
+      await saveConfig(config, course.id);
+    }
     groups = mergeCustomAssignments(groups, getCustomAssignments(config));
     // Check if ungraded/missing assignments are included in the grade calculation process
     const gradedAssignmentsOnly = document.getElementById('only_consider_graded_assignments')?.checked ?? true;
     // Store assignments and other data for each category
     const map = {}; 
-    // Store mapping from group id to group name
-    const groupMap = {};
     // Check if config weighting is valid
-    const validWeighting = !isObjectEmpty(config.weights) && (function() {
-      const weightValues = Object.values(config.weights);
-      return weightValues.length === groups.length && weightValues.every(weight => weight !== undefined && weight !== null);
-    })();
+    const validWeighting = hasValidWeights(config, groups);
     if (config.use_weighting === undefined) {
       // The course will use weighting if the course provides weighting or if the config has weighting
       // Weighting will be invalidated if assignment groups are invalidated
@@ -4217,13 +4303,12 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
     // Calculate statistics and grades for each assignment group and store them in the map
     for (const group of groups) {
       let statsGroupTotal = 0;
-      map[group.name] = {};
-      groupMap[group.id] = group.name;
-      map[group.name].weight = is_course_unweighted ? 1 : (validWeighting ? config.weights[group.name] : group.group_weight);
-      map[group.name].grades = new Array();
+      map[group.id] = {};
+      map[group.id].weight = is_course_unweighted ? 1 : (validWeighting ? config.weights[group.id] : group.group_weight);
+      map[group.id].grades = new Array();
       if (getCourseStatistics) {
         for (const [stat] of STAT_FIELDS) {
-          map[group.name][stat] = { weight: map[group.name].weight, grades: [] };
+          map[group.id][stat] = { weight: map[group.id].weight, grades: [] };
         }
       }
       for (const assignment of group.assignments) {
@@ -4239,7 +4324,7 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
         if (score === null || score === undefined) {
           continue;
         }
-        map[group.name].grades.push({
+        map[group.id].grades.push({
           id: assignment.id,
           score,
           total,
@@ -4248,7 +4333,7 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
           // Contribute to the score total of all of the grades for each stat
           for (const [stat, field] of STAT_FIELDS) {
             const statScore = statistics[field] === null ? 0 : statistics[field];
-            map[group.name][stat].grades.push({
+            map[group.id][stat].grades.push({
               id: assignment.id,
               score: statScore,
               total
@@ -4259,18 +4344,18 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
       }
       // Update map with computed values for the current group
       if (getCourseStatistics) {
-        map[group.name].statsTotal = statsGroupTotal;
+        map[group.id].statsTotal = statsGroupTotal;
       }
     }
-    const gradeGroups = groups.map(group => map[group.name]);
+    const gradeGroups = groups.map(group => map[group.id]);
     // Remove 'dropped' class from all rows that currently have it (re-apply the 'dropped' class manually)
     document.querySelectorAll('#grades_summary .dropped').forEach(assignment => assignment.classList.remove('dropped'));
     // Attempt to perform drops here (also update UI for dropped assignments)
     for (const group of groups) {
       // Get the raw number of drops (necessary adjustments are made by applyDrops)
-      const lowDrops = config.drops?.[group.name]?.[0] ?? group.rules.drop_lowest ?? 0;
-      const highDrops = config.drops?.[group.name]?.[1] ?? group.rules.drop_highest ?? 0;
-      applyDrops(map[group.name], lowDrops, highDrops, group.rules.never_drop, undefined, assignment => {
+      const lowDrops = config.drops?.[group.id]?.[0] ?? group.rules.drop_lowest ?? 0;
+      const highDrops = config.drops?.[group.id]?.[1] ?? group.rules.drop_highest ?? 0;
+      applyDrops(map[group.id], lowDrops, highDrops, group.rules.never_drop, undefined, assignment => {
         // Apply dropped UI by adding the 'dropped' class to the assignment row that is being dropped (uses assignment ID)
         if (document.title !== 'Dashboard') {
           document.getElementById(`submission_${assignment.id}`).classList.add('dropped');
@@ -4278,7 +4363,7 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
       });
       if (getCourseStatistics) {
         for (const [stat] of STAT_FIELDS) {
-          const statData = map[group.name][stat];
+          const statData = map[group.id][stat];
           applyDrops(statData, lowDrops, highDrops, group.rules.never_drop);
         }
       }
@@ -4287,10 +4372,10 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
     const groupTotals = document.querySelectorAll('.group_total');
     for (const row of groupTotals) {
       const groupID = /\d+/.exec(row.id)[0];
-      const groupName = groupMap[groupID];
-      const groupScore = groupName === undefined ? '0.00' : (+map[groupName].score.toLocaleString('en-US')).toFixed(2);
-      const groupTotal = groupName === undefined ? '0.00' : (+map[groupName].total.toLocaleString('en-US')).toFixed(2);
-      const groupPercentage = groupName === undefined ? 0 : Math.round(1e4 * map[groupName].decimal) / 1e2;
+      const group = map[groupID];
+      const groupScore = group === undefined ? '0.00' : (+group.score.toLocaleString('en-US')).toFixed(2);
+      const groupTotal = group === undefined ? '0.00' : (+group.total.toLocaleString('en-US')).toFixed(2);
+      const groupPercentage = group === undefined ? 0 : Math.round(1e4 * group.decimal) / 1e2;
       // Change the text while also removing the child of these elements, thus severing cell from any Canvas-enforced updates
       row.querySelector('span.tooltip').textContent = groupTotal === '0.00' ? 'N/A' : groupPercentage + '%';
       row.querySelector('td.details').textContent = `${groupScore} / ${groupTotal}`;
