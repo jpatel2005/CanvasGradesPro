@@ -40,13 +40,17 @@ const NON_NEGATIVE_NUMBER = /^((\d+(\.(\d+)?)?)|(\.\d+))$/;
 // Fetch every page of a paginated Canvas API endpoint
 const fetchAllPages = async function(url) {
   const items = [];
-  for (let page = 1;; page++) {
-    const pageItems = await (await fetch(`${url}&page=${page}`)).json();
-    if (pageItems.length === 0) {
-      return items;
+  let curr = `${url}&page=1`;
+  while (curr) {
+    const response = await fetch(curr);
+    if (!response.ok) {
+      throw new Error(`Canvas API request failed (${response.status}): ${curr}`);
     }
+    const pageItems = await response.json(); 
     items.push(...pageItems);
+    curr = response.headers.get('Link')?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
   }
+  return items;
 }
 
 // Function for abstracting the config saving process
@@ -948,6 +952,18 @@ if (document.title === 'Dashboard') {
   });
   window.maxActiveSemesterId = -1;
   window.maxActiveSemesterName = -1;
+  // Store grades that are computed for the grade overlay (to prevent re-calculation)
+  let overlaysPromise = null;
+  const computedGrades = {};
+  const gradingStandards = {};
+  const getDashboardGradingStandard = function(course) {
+    if (course.grading_standard_id === null || course.grading_standard_id === undefined) {
+      return null;
+    }
+    const key = `${course.id},${course.grading_standard_id}`;
+    gradingStandards[key] ??= retrieveGradingStandard(course.id, course.grading_standard_id);
+    return gradingStandards[key];
+  }
   fetch('/api/v1/dashboard/dashboard_cards', {
     method: 'GET'
   })
@@ -970,6 +986,8 @@ if (document.title === 'Dashboard') {
     }));
   })
   .then(async courses => {
+    // Get all config settings from storage
+    const loadedConfig = await getConfig();
     // Listen for updating grade overlays when the settings are updated using the popup
     chrome.storage.onChanged.addListener(async (changes, _namespace) => {
       for await (const [key, { newValue: config }] of Object.entries(changes)) {
@@ -977,12 +995,13 @@ if (document.title === 'Dashboard') {
         if (key !== 'grade_overlay' && key !== 'gpa_card') {
           continue;
         }
+        loadedConfig[key] = config;
         // If the storage update was for the gpa card, then handle that then exit
         if (key === 'gpa_card') {
           // Check if the gpa card is being hidden
           const gpaCard = document.querySelector('.ic-DashboardCard:has(> #canvas-grades-pro-gpa-calculator)');
           if (gpaCard === null) {
-            console.error('GPA card does not exist');
+            continue;
           }
           const hidingCard = config.show_card === false;
           // If we are hiding the gpa card, then set the display to none before continuing
@@ -1004,10 +1023,16 @@ if (document.title === 'Dashboard') {
           }
           continue;
         }
-        // Get all of the grade overlays
-        const gradeOverlays = document.getElementById('DashboardCard_Container').querySelectorAll('.grade_overlay');
         // Check if the grade overlays are being hidden
         const hidingOverlays = config.show_overlay === false;
+        if (!hidingOverlays && config.use_custom_font) {
+          await applyCustomFont(config.custom_font ?? '');
+          if (loadedConfig.grade_overlay !== config) {
+            continue;
+          }
+        }
+        // Get all of the grade overlays
+        const gradeOverlays = document.querySelectorAll('#DashboardCard_Container .grade_overlay');
         for (const gradeOverlay of gradeOverlays) {
           // If we are hiding the grade overlays, then set the display to none before continuing 
           if (hidingOverlays) {
@@ -1021,9 +1046,6 @@ if (document.title === 'Dashboard') {
           // Update styling for the grade overlays
           gradeOverlay.style.backgroundColor = config.background_color;
           gradeOverlay.style.color = config.text_color;
-          if (config.use_custom_font) {
-            await applyCustomFont(config.custom_font ?? '');
-          }
           gradeOverlay.style.fontFamily = config.use_custom_font ? window.customFont ?? config.font_style : config.font_style;
           gradeOverlay.textContent = grade === 'NG' ? `No Grade ${config.show_letter_grade ? '(NG)' : ''}` : `${grade}%`;
           // Show the letter grade on the display if configured
@@ -1033,20 +1055,18 @@ if (document.title === 'Dashboard') {
         }
       }
     });
-    // Get all config settings from storage
-    const config = await getConfig();
     // Cleanup bad config data
-    if (config.undefined !== undefined) {
+    if (loadedConfig.undefined !== undefined) {
       await chrome.storage.local.remove(['undefined']);
       await chrome.storage.sync.remove(['undefined']);
     }
     // Store the primary color (used for customizing the popup)
-    if (config.primary_color === undefined) {
-      config.primary_color = getComputedStyle(document.body).getPropertyValue('--dt-color-primary');
-      await saveConfig(config.primary_color, 'primary_color');
+    if (loadedConfig.primary_color === undefined) {
+      loadedConfig.primary_color = getComputedStyle(document.body).getPropertyValue('--dt-color-primary');
+      await saveConfig(loadedConfig.primary_color, 'primary_color');
     }
     // Return config for the current course and the global config
-    return [courses, config];
+    return [courses, loadedConfig];
   })
   .then(async ([courses,config]) => {
     // check if the user is in card view mode (if not, then inject the hint then exit since nothing else will work)
@@ -1057,28 +1077,46 @@ if (document.title === 'Dashboard') {
     const dashboardCardContainer = document.getElementById('DashboardCard_Container');
     // Get the container for all of the dashboard cards
     const cardsContainer = dashboardCardContainer.children[0].children[0];
-    // Store grades that are computed for the grade overlay (to prevent re-calculation) - Format: { course_id : [course_grade, course_letter_grade] }
-    window.computedGrades = {};
     // Map all of the courses to the grades in that course
-    const gradePromises = courses.map(async (course, index) => {
+    const fontPromise = config.grade_overlay?.use_custom_font ? applyCustomFont(config.grade_overlay.custom_font ?? '') : null;
+    const gradePromises = courses.map(async course => {
       // Attempt to get the card for the current course
       const card = cardsContainer.querySelector(`a[href='/courses/${course.id}']`)?.parentElement ?? null;
       if (card === null) {
-        courses[index] = null;
         return null;
       }  
       try {
         // Get the config for the current class (default to an empty object if the current class has no config)
         const classConfig = config[course.id] ?? {};
-        const overlayConfig = config.grade_overlay ?? {};
-        // Get the grade for the current class (using config and class grading standard if available)
-        const grade = (await getCourseGrade(courses[index], classConfig, null, null, false))[0];
-        // Use the default grading standard if the current class has no grading standard
-        if (isObjectEmpty(classConfig.grading_standard)) {
-          classConfig.grading_standard = course.grading_standard_id !== null && course.grading_standard_id !== undefined ? ((await retrieveGradingStandard(course.id, course.grading_standard_id)) ?? config.default_grading_standard ?? default_grading_standard) : config.default_grading_standard ?? default_grading_standard;
-        }
+        const courseGradePromise = getCourseGrade(course, classConfig, null, null, false).then(grades => grades[0]);
+        // Get the grade and grading standard for the current class in parallel
+        const gradingStandardPromise = isObjectEmpty(classConfig.grading_standard) ? getDashboardGradingStandard(course) : classConfig.grading_standard;
+        const [grade, classGradingStandard] = await Promise.all([
+          courseGradePromise,
+          gradingStandardPromise
+        ]);
+        computedGrades[course.id] = grade;
         // Get the letter grade for the current course
-        const letterGrade = await getLetterGrade(classConfig.grading_standard, grade);
+        // Use the default grading standard if the current class has no grading standard
+        const letterGrade = await getLetterGrade(classGradingStandard ?? config.default_grading_standard ?? default_grading_standard, grade);
+        return { card, course, grade, letterGrade };
+      } catch (err) {
+        console.error(`Failed to get grade for course ${course.id}:`, err);
+        return null;
+      }
+    });
+    // Wait for course grades and custom font (if applicable)
+    // Only gradePromises gives a response so only need to save that
+    overlaysPromise = Promise.all(gradePromises);
+    Promise.all([overlaysPromise, fontPromise]).then(([results]) => {
+      const overlayConfig = config.grade_overlay ?? {};
+      const hidingOverlays = overlayConfig.show_overlay === false;
+      const fontFamily = overlayConfig.use_custom_font ? window.customFont ?? (overlayConfig.font_style ?? 'cursive') : overlayConfig.font_style ?? 'cursive';
+      for (const result of results) {
+        if (result === null) {
+          continue;
+        }
+        const { card, course, grade, letterGrade } = result;
         const gradeOverlay = document.createElement('a');
         gradeOverlay.href = `/courses/${course.id}/grades`;
         // Style the grade overlay using config (or use default values if there isn't any)
@@ -1088,13 +1126,10 @@ if (document.title === 'Dashboard') {
         gradeOverlay.style.padding = '2px 6px 2px';
         gradeOverlay.style.borderRadius = '5px';
         gradeOverlay.style.zIndex = 1;
-        gradeOverlay.style.display = 'none';
+        gradeOverlay.style.display = hidingOverlays ? 'none' : 'block';
         gradeOverlay.style.backgroundColor = overlayConfig.background_color ?? 'black';
         gradeOverlay.style.color = overlayConfig.text_color ?? 'white';
-        if (overlayConfig.use_custom_font) {
-          await applyCustomFont(overlayConfig.custom_font ?? '');
-        }
-        gradeOverlay.style.fontFamily = overlayConfig.use_custom_font ? window.customFont ?? (overlayConfig.font_style ?? 'cursive') : overlayConfig.font_style ?? 'cursive';
+        gradeOverlay.style.fontFamily = fontFamily;
         gradeOverlay.textContent = grade === 'NG' ? 'No Grade (NG)' : `${grade}%`;
         gradeOverlay.dataset.grade = grade;
         gradeOverlay.dataset.letterGrade = letterGrade;
@@ -1104,26 +1139,10 @@ if (document.title === 'Dashboard') {
         }
         gradeOverlay.classList.add('grade_overlay');
         card.prepend(gradeOverlay);
-        window.computedGrades[course.id.toString()] = grade;
-        return grade;
-      } catch (err) {
-        console.error(`Failed to get grade for course ${course.id}:`, err);
-        return null;
       }
-    });
-    // Wait for all of the grades to be set before continuing
-    await Promise.all(gradePromises);
-    return config;
-  })
-  .then(config => {
-    const hidingOverlays = config.grade_overlay?.show_overlay === false;
-    // Do not show the grade overlay if the config is set to hide overlays
-    if (hidingOverlays) {
-      return config;
-    }
-    // Grades overlays were all configured, so show them all at once (they are not being hidden)
-    document.querySelectorAll('.grade_overlay').forEach(gradeOverlay => {
-      gradeOverlay.style.display = 'block';
+    })
+    .catch(err => {
+      console.error('An error has occured while loading grade overlays', err);
     });
     return config;
   })
@@ -1467,8 +1486,6 @@ if (document.title === 'Dashboard') {
     // Create card for your GPA (add it before all of the cards for your classes)
     const gpaCard = document.createElement('div');
     gpaCard.classList.add('ic-DashboardCard');
-    // Hide the gpa card while it is being configured
-    gpaCard.style.display = 'none';
     gpaCard.appendChild(gpaCalculatorContainer);
     // Get all of the courses that the user has taken (that they can view or at least know the existance of)
     let allCourses = await fetchAllPages(`/api/v1/courses?per_page=100&include[]=term&state[]=unpublished&state[]=available&state[]=completed&state[]=deleted&enrollment_type=student`);
@@ -1490,12 +1507,6 @@ if (document.title === 'Dashboard') {
     // If the course name cannot be retrieved from Canvas or from config, then filter it out
     allCourses = allCourses.filter(course => course.course_code !== undefined && course.course_code.trim() !== '');
     let gpaStandard = config.default_gpa_standard ?? default_gpa_standard;
-    // Consider the user preference for adding the gpa card to the beginning or end of the dashboard card container
-    if ((config.gpa_card?.position ?? 'first') === 'first') {
-      document.querySelector('.ic-DashboardCard__box__container').prepend(gpaCard);
-    } else {
-      document.querySelector('.ic-DashboardCard__box__container').appendChild(gpaCard);
-    }
     // Create popup for editing the configuration for the gpa calculator
     const gpaCoursePopup = document.createElement('div');
     const overlay = document.createElement('div');
@@ -2352,7 +2363,6 @@ if (document.title === 'Dashboard') {
         }
         const courseConfig = config[course.id] ?? {};
         const termData = window.semesters[course.term?.id];
-        // const classGradingStandard = course.grading_standard_id !== null && course.grading_standard_id !== undefined ? (await retrieveGradingStandard(course.id, course.grading_standard_id)) : null;
         if (course.term?.id === currentSemesterId) {
           window.currentTermCredits.push(Number(config.gpa?.[course.id]?.credits ?? -1));
         }
@@ -2361,9 +2371,14 @@ if (document.title === 'Dashboard') {
         // Clear AUTO when the course grade requires a manually entered final grade
         let letterGrade = savedGrade === 'AUTO' ? '' : savedGrade;
         if (autoFlag) {
-          const classGradingStandard = course.grading_standard_id !== null && course.grading_standard_id !== undefined ? await retrieveGradingStandard(course.id, course.grading_standard_id) : null;
-          const grade = window.computedGrades[course.id.toString()] ?? (await getCourseGrade(course, courseConfig, null, null, false))[0];
-          const tmpLetterGrade = await getLetterGrade(courseConfig.grading_standard ?? classGradingStandard ?? config.default_grading_standard ?? default_grading_standard, grade) ?? null;
+          const courseGradePromise =  computedGrades[course.id] ?? getCourseGrade(course, courseConfig, null, null, false).then(grades => grades[0]);
+          const gradingStandardPromise = isObjectEmpty(courseConfig.grading_standard) ? getDashboardGradingStandard(course) : courseConfig.grading_standard;
+          const [grade, classGradingStandard] = await Promise.all([
+            courseGradePromise,
+            gradingStandardPromise  
+          ]);
+          const tmpLetterGrade = await getLetterGrade(classGradingStandard ?? config.default_grading_standard ?? default_grading_standard, grade) ?? null;
+          computedGrades[course.id] ??= grade;
           // If there is no calculated grade but the grade is set to "AUTO", then use the max grade available. 
           // If the letter grade could not be computed, use blank, or else just use the computed letter grade
           letterGrade = tmpLetterGrade === null ? maxLetterGrade : (tmpLetterGrade === 'N/A' ? '' : tmpLetterGrade);
@@ -2492,10 +2507,15 @@ if (document.title === 'Dashboard') {
         await saveConfig(config.gpa, 'gpa');
       }
     }
+    await overlaysPromise;
     await calculateGpa(true);
     // Show the gpa card after it has been fully configured (only if show mode is enabled)
-    if (config.gpa_card?.show_card !== false) {
-      gpaCard.style.display = '';
+    gpaCard.style.display = config.gpa_card?.show_card === false ? 'none' : '';
+    // Consider the user preference for adding the gpa card to the beginning or end of the dashboard card container
+    if ((config.gpa_card?.position ?? 'first') === 'first') {
+      document.querySelector('.ic-DashboardCard__box__container').prepend(gpaCard);
+    } else {
+      document.querySelector('.ic-DashboardCard__box__container').appendChild(gpaCard);
     }
   })
   .catch(err => {
@@ -2535,16 +2555,18 @@ if (document.title === 'Dashboard') {
       tableContainer.firstElementChild.appendChild(table);
     }
     // Hide the table before it is configured
-    const course = await (await fetch(`/api/v1/courses/${courseID}?include[]=total_scores`, {
-      method: 'GET'
-    })).json();
-    const courseAssignments = await fetchAllPages(`/api/v1/courses/${courseID}/assignment_groups?per_page=100&include[]=assignments&include[]=score_statistics&include[]=overrides&include[]=submission`);
+    const coursePromise = fetch(`/api/v1/courses/${courseID}?include[]=total_scores`).then(response => response.json());
+    const gradingStandardPromise = coursePromise.then(course => course.grading_standard_id !== null && course.grading_standard_id !== undefined ? retrieveGradingStandard(course.id, course.grading_standard_id) : null);
+    const [course, courseAssignments, gradingStandard] = await Promise.all([
+      coursePromise,
+      fetchAllPages(`/api/v1/courses/${courseID}/assignment_groups?per_page=100&include[]=assignments&include[]=score_statistics&include[]=overrides&include[]=submission`),
+      gradingStandardPromise
+    ]);
+    classGradingStandard = gradingStandard;
+
     const groupLabels = getGroupLabels(courseAssignments);
     if (migrateGroupSettings(config, courseAssignments)) {
       await saveConfig(config, courseID);
-    }
-    if (course.grading_standard_id !== null && course.grading_standard_id !== undefined) {
-      classGradingStandard = await retrieveGradingStandard(course.id, course.grading_standard_id);
     }
     // If there is no weighting rules in config, then use the class default (if there is one)
     // If the class does not use weighting, then leave the value
@@ -4280,7 +4302,7 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
   }
   // If the assignment groups have not been provided, then fetch them and update the groups variable
   if (groups === null) {
-    groups = await fetchAllPages(`/api/v1/courses/${course.id}/assignment_groups?per_page=100&include[]=assignments&include[]=score_statistics&include[]=overrides&include[]=submission`);
+    groups = await fetchAllPages(`/api/v1/courses/${course.id}/assignment_groups?per_page=100&include[]=assignments${getCourseStatistics ? '&include[]=score_statistics' : ''}&include[]=overrides&include[]=submission`);
   }
   try {
     if (migrateGroupSettings(config, groups)) {
