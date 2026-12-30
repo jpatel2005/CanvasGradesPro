@@ -945,8 +945,97 @@ const injectDashboardCardViewHint = async function() {
   }
 }
 
+// Request all of the necessary information for the dashboard page (for grade overlay and gpa card) using one GraphQL request
+const fetchDashboardCourses = async function(cards, profilePromise) {
+  // Retrieve token required to make a request from the API (token is stored in the user's cookies)
+  const token = (/(^|;) *_csrf_token=([^;]*)/.exec(document.cookie) || '')[2];
+  if (token === undefined || cards.length === 0) {
+    return null;
+  }
+  try {
+    // fetch user id from the profile promise
+    const profile = await profilePromise;
+    if (profile?.id === null || profile?.id === undefined) {
+      return null;
+    }
+    // fetch all relevant course data
+    const response = await fetch('/api/graphql', {
+      method: 'POST',
+      headers: {
+        "content-type": "application/json",
+        "x-csrf-token": decodeURIComponent(token),
+      },
+      body: JSON.stringify({
+        query: "query DashboardGrades($ids: [ID!]!, $userId: ID!) { courses(ids: $ids) { _id term { _id name } applyGroupWeights settings { gradingStandardId } assignmentGroups { _id name groupWeight rules { dropLowest dropHighest neverDrop { _id } } } assignmentsConnection(first: 100, filter: {gradingPeriodId: null}) { pageInfo { hasNextPage } nodes { _id assignmentGroupId pointsPossible omitFromFinalGrade hasSubAssignments } } submissionsConnection( first: 100 studentIds: [$userId] filter: {states: [submitted, unsubmitted, pending_review, graded, ungraded]} ) { pageInfo { hasNextPage } nodes { assignmentId score missing state } } }}",
+        variables: { ids: cards.map(card => String(card.id)), userId: String(profile.id) }
+      })
+    });
+    if (!response.ok) {
+      return null;
+    }
+    // check if request was successful then create map of course data 
+    const { data, errors } = await response.json();
+    if (data?.courses === null || data?.courses === undefined || errors?.length > 0) {
+      return null;
+    }
+    // Map course IDs to course data
+    return new Map(data.courses.map(course => [course._id, course]));
+  } catch {
+    return null;
+  }
+}
+
+// Convert GraphQL course data into the assignment group format expected by getCourseGrade
+// Return null when pagination or unsupported assignment cases require falling back to REST
+const parseDashboardGroups = function(course) {
+  const { assignmentGroups, assignmentsConnection, submissionsConnection } = course;
+  // Fallback to REST if the course data is incomplete or requires pagination
+  if (assignmentGroups === null || assignmentGroups === undefined || (assignmentsConnection?.pageInfo?.hasNextPage ?? true) || (submissionsConnection?.pageInfo?.hasNextPage ?? true)) {
+    return null;
+  }
+  // Convert assignment groups to the REST API format
+  const groups = new Map(assignmentGroups.map(group => [group._id, {
+    id: +group._id,
+    name: group.name,
+    group_weight: group.groupWeight,
+    rules: {
+      drop_lowest: group.rules?.dropLowest,
+      drop_highest: group.rules?.dropHighest,
+      never_drop: group.rules?.neverDrop?.map(assignment => +assignment._id),
+    },
+    assignments: []
+  }]));
+  // Map assignment IDs to submissions
+  const submissions = new Map(submissionsConnection.nodes.map(submission => [submission.assignmentId, submission]));
+  // Match each processed assignment with its submission and assignment group
+  for (const assignment of assignmentsConnection.nodes) {
+    const group = groups.get(assignment.assignmentGroupId);
+    if (group === undefined || assignment.omitFromFinalGrade || assignment.pointsPossible === null) {
+      continue;
+    }
+    const submission = submissions.get(assignment._id);
+    // Use REST for missing submissions or discussion checkpoints (REST can report pending_review)
+    if (submission === undefined || assignment.hasSubAssignments) {
+      return null;
+    }
+    group.assignments.push({
+      id: +assignment._id,
+      points_possible: assignment.pointsPossible,
+      submission: {
+        score: submission.score,
+        missing: submission.missing,
+        workflow_state: submission.state
+      }
+    });
+  }
+  return Array.from(groups.values());
+}
+
 // Dashboard page
 if (document.title === 'Dashboard') {
+  // Fetch profile (needed for userId for GraphQL query)
+  const profilePromise = fetch('/api/v1/users/self/profile').then(response => response.json()).catch(() => null);
+  let allCoursesPromise = null;
   injectDashboardCardViewHint().catch(err => {
     console.error('An error has occurred when injecting the dashboard card view indicator', err);
   });
@@ -968,9 +1057,24 @@ if (document.title === 'Dashboard') {
     method: 'GET'
   })
   .then(response => response.json())
-  .then(cards => {
+  .then(async cards => {
+    if (!checkIfInCardView()) {
+      return null;
+    }
+    allCoursesPromise = fetchAllPages(`/api/v1/courses?per_page=100&include[]=term&state[]=unpublished&state[]=available&state[]=completed&state[]=deleted&enrollment_type=student`);
+    // Prevent an unhandled rejection until promise is awaited
+    allCoursesPromise.catch(() => {});
+    // Fetch all course data for the grade overlay and gpa calculator
+    const dashboardCourses = await fetchDashboardCourses(cards, profilePromise);
     return Promise.all(cards.map(async card => {
-      const course = await (await fetch(`api/v1/courses/${card.id}?include[]=term`, {
+      const dashboardCourse = dashboardCourses?.get(String(card.id));
+      const term = dashboardCourse?.term === null || dashboardCourse?.term === undefined ? undefined : { id: +dashboardCourse.term._id, name: dashboardCourse.term.name };
+      // Populate course using dashboard courses data and fallback to REST if necessary
+      const course = dashboardCourse !== undefined ? {
+        term,
+        apply_assignment_group_weights: dashboardCourse.applyGroupWeights,
+        grading_standard_id: dashboardCourse.settings?.gradingStandardId
+      } : await (await fetch(`api/v1/courses/${card.id}?include[]=term`, {
         method: 'GET'
       })).json();
       if (course.term !== undefined && window.maxActiveSemesterId < course.term.id) {
@@ -981,7 +1085,8 @@ if (document.title === 'Dashboard') {
         id: card.id,
         course_code: card.courseCode,
         apply_assignment_group_weights: course.apply_assignment_group_weights,
-        grading_standard_id: course.grading_standard_id
+        grading_standard_id: course.grading_standard_id,
+        groups: dashboardCourse !== undefined ? parseDashboardGroups(dashboardCourse) : null
       }
     }));
   })
@@ -1070,13 +1175,15 @@ if (document.title === 'Dashboard') {
   })
   .then(async ([courses,config]) => {
     // check if the user is in card view mode (if not, then inject the hint then exit since nothing else will work)
-    if (!checkIfInCardView()) {
+    if (courses === null || !checkIfInCardView()) {
       await injectDashboardCardViewHint();
       return config;
     }
-    const dashboardCardContainer = document.getElementById('DashboardCard_Container');
     // Get the container for all of the dashboard cards
-    const cardsContainer = dashboardCardContainer.children[0].children[0];
+    const cardsContainer = document.querySelector('.ic-DashboardCard__box__container') ?? await waitForDOMElementRender('.ic-DashboardCard__box__container', 2000);
+    if (cardsContainer === null) {
+      return config;
+    }
     // Map all of the courses to the grades in that course
     const fontPromise = config.grade_overlay?.use_custom_font ? applyCustomFont(config.grade_overlay.custom_font ?? '') : null;
     const gradePromises = courses.map(async course => {
@@ -1088,7 +1195,7 @@ if (document.title === 'Dashboard') {
       try {
         // Get the config for the current class (default to an empty object if the current class has no config)
         const classConfig = config[course.id] ?? {};
-        const courseGradePromise = getCourseGrade(course, classConfig, null, null, false).then(grades => grades[0]);
+        const courseGradePromise = getCourseGrade(course, classConfig, course.groups, null, false).then(grades => grades[0]);
         // Get the grade and grading standard for the current class in parallel
         const gradingStandardPromise = isObjectEmpty(classConfig.grading_standard) ? getDashboardGradingStandard(course) : classConfig.grading_standard;
         const [grade, classGradingStandard] = await Promise.all([
@@ -1147,7 +1254,7 @@ if (document.title === 'Dashboard') {
     return config;
   })
   .then(async config => {
-    if (!checkIfInCardView()) {
+    if (allCoursesPromise === null || document.querySelector('.ic-DashboardCard__box__container') === null || !checkIfInCardView()) {
       return;
     }
     // GPA Calculator
@@ -1488,7 +1595,7 @@ if (document.title === 'Dashboard') {
     gpaCard.classList.add('ic-DashboardCard');
     gpaCard.appendChild(gpaCalculatorContainer);
     // Get all of the courses that the user has taken (that they can view or at least know the existance of)
-    let allCourses = await fetchAllPages(`/api/v1/courses?per_page=100&include[]=term&state[]=unpublished&state[]=available&state[]=completed&state[]=deleted&enrollment_type=student`);
+    let allCourses = await allCoursesPromise;
     config.gpa ??= {};
     const courseIds = new Set(allCourses.map(course => course.id.toString()));
     for (const [id, { name, term }] of Object.entries(config.gpa)) {
@@ -2513,9 +2620,9 @@ if (document.title === 'Dashboard') {
     gpaCard.style.display = config.gpa_card?.show_card === false ? 'none' : '';
     // Consider the user preference for adding the gpa card to the beginning or end of the dashboard card container
     if ((config.gpa_card?.position ?? 'first') === 'first') {
-      document.querySelector('.ic-DashboardCard__box__container').prepend(gpaCard);
+      document.querySelector('.ic-DashboardCard__box__container')?.prepend(gpaCard);
     } else {
-      document.querySelector('.ic-DashboardCard__box__container').appendChild(gpaCard);
+      document.querySelector('.ic-DashboardCard__box__container')?.appendChild(gpaCard);
     }
   })
   .catch(err => {
