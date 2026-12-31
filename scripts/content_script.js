@@ -346,6 +346,77 @@ const calculateRawCourseGrade = function(groups, weighted) {
   return weighted ? (100 / total) * score : 100 * score / total;
 }
 
+// Compute separate totals for earned and possible points on one integer scale
+const sumExactGradePoints = function(grades) {
+  let score = 0n;
+  let total = 0n;
+  let places = 0;
+  for (const grade of grades) {
+    const [earned, earnedPlaces] = decimalGradeValue(grade.score);
+    const [possible, possiblePlaces] = decimalGradeValue(grade.total);
+    const nextPlaces = Math.max(places, earnedPlaces, possiblePlaces);
+    const scale = 10n ** BigInt(nextPlaces - places);
+    score = score * scale + earned * 10n ** BigInt(nextPlaces - earnedPlaces);
+    total = total * scale + possible * 10n ** BigInt(nextPlaces - possiblePlaces);
+    places = nextPlaces;
+  }
+  return [score, total];
+}
+
+// Keep the retained point ratios exact until the course percentage is rounded
+const calculateRoundedCourseGrade = function(groups, weighted) {
+  // If unweighted then put all assignments in one group 
+  if (!weighted) {
+    const grades = [];
+    for (const group of groups) {
+      grades.push(...group.grades);
+    }
+    groups = [{ weight: 1, grades }];
+  }
+  const weights = groups.map(group => decimalGradeValue(+group.weight));
+  const weightPlaces = weights.reduce((max,[_,places]) => Math.max(max, places), 0);
+  let numerator = 0n;
+  let denominator = 1n;
+  let totalWeight = 0n;
+  for (let i = 0; i < groups.length; i++) {
+    const [coeff, places] = weights[i];
+    if (coeff === 0n) {
+      continue;
+    }
+    const [score, total] = sumExactGradePoints(groups[i].grades);
+    if (total === 0n) {
+      continue;
+    }
+    // scale weight to match weightPlaces
+    const weight = coeff * 10n ** BigInt(weightPlaces - places);
+    // First compute the GCD of the two denominators
+    let gcd = denominator; // gcd(denominator,total)
+    let remainder = total;
+    while (remainder !== 0n) {
+      [gcd, remainder] = [remainder, gcd % remainder];
+    }
+    // Scale both numerators to the least common denominator and add them
+    // Numerator and denominator represent the accumulated weighted sum
+    // Cross multiply to get new numerator and denominator, but divide both by gcd to keep numbers smaller
+    // (numerator / denominator) + ((weight * score) / total) = ((numerator * total) + (weight * score * denominator)) / (denominator * total)
+    // gcd divides total and denominator, so all divisions are exact
+    numerator = numerator * (total / gcd) + weight * score * (denominator / gcd);
+    denominator *= total / gcd;
+    totalWeight += weight;
+  }
+  if (totalWeight === 0n) {
+    return null;
+  }
+  denominator *= totalWeight;
+  const sign = (numerator < 0n) === (denominator < 0n) ? 1 : -1;
+  const absNumerator = numerator < 0n ? -numerator : numerator;
+  const absDenominator = denominator < 0n ? -denominator : denominator;
+  // Multiply by 10000 to preserve two decimal places of the percentage
+  // Add half the denominator to round instead of truncate
+  const hundredths = (10000n * absNumerator + (absDenominator / 2n)) / absDenominator;
+  return sign * Number(hundredths) / 100;
+}
+
 // Record the first hundredth where a feasible retained/dropped pair changes order
 const recordDropBoundary = function(assignments, droppable, retained, score, total, maximizeRetained, exact) {
   const target = assignments.find(assignment => assignment.id === exact.targetId);
@@ -4462,6 +4533,9 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
           // Contribute to the score total of all of the grades for each stat
           for (const [stat, field] of STAT_FIELDS) {
             const statScore = statistics[field] === null ? 0 : statistics[field];
+            if (statScore === undefined) {
+              continue;
+            }
             map[group.id][stat].grades.push({
               id: assignment.id,
               score: statScore,
@@ -4504,7 +4578,7 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
       const group = map[groupID];
       const groupScore = group === undefined ? '0.00' : (+group.score.toLocaleString('en-US')).toFixed(2);
       const groupTotal = group === undefined ? '0.00' : (+group.total.toLocaleString('en-US')).toFixed(2);
-      const groupPercentage = group === undefined ? 0 : Math.round(1e4 * group.decimal) / 1e2;
+      const groupPercentage = group === undefined ? 0 : (calculateRoundedCourseGrade([group], false) ?? 0);
       // Change the text while also removing the child of these elements, thus severing cell from any Canvas-enforced updates
       row.querySelector('span.tooltip').textContent = groupTotal === '0.00' ? 'N/A' : groupPercentage + '%';
       row.querySelector('td.details').textContent = `${groupScore} / ${groupTotal}`;
@@ -4519,16 +4593,14 @@ const getCourseGrade = async function(course, config, groups, whatIfScores, getC
       }
       window.coursePoints = [score, total];
     }
-    const rawCourseGrade = calculateRawCourseGrade(gradeGroups, !is_course_unweighted);
-    const courseGrade = rawCourseGrade === null ? 'NG' : +rawCourseGrade.toFixed(2);
+    const courseGrade = calculateRoundedCourseGrade(gradeGroups, !is_course_unweighted) ?? 'NG';
     return [courseGrade].concat(STAT_FIELDS.map(([stat]) => {
       if (!getCourseStatistics) {
         return -1;
       }
       // Exclude groups without usable Canvas statistics
       const statGroups = gradeGroups.filter(group => group.statsTotal !== 0).map(group => group[stat]);
-      const rawGrade = calculateRawCourseGrade(statGroups, !is_course_unweighted);
-      return rawGrade === null ? -1 : +rawGrade.toFixed(2);
+      return calculateRoundedCourseGrade(statGroups, !is_course_unweighted) ?? -1;
     }));
   } catch (err) {
     console.error(`An error has occured when calculating the course grade for ${course.course_code}`, err);
