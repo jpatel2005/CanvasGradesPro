@@ -24,6 +24,7 @@ CanvasGradesPro adds grade tracking and calculation tools directly to Canvas. It
   - View your term and cumulative GPA
   - Set custom grade-to-GPA mappings
   - Find the minimum term GPA needed to reach a cumulative GPA goal
+- Add custom assignments
 - Set custom assignment group weights
 - Set custom assignment group drop rules
 - Set custom letter grade ranges
